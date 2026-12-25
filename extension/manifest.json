@@ -1,8 +1,0 @@
-{
-  "manifest_version": 3,
-  "name": "WG Gate",
-  "version": "1.0",
-  "permissions": ["storage"],
-  "host_permissions": ["http://127.0.0.1/*"],
-  "action": { "default_popup": "popup.html" }
-}
