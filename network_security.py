@@ -1,30 +1,25 @@
 
 """
-CryptoPerimeter - Real Network Event Analysis
+Cryptographically Authorised Virtual Network Perimeters
 George Wagenknecht
 
-Windows 11 / Python 3.10+
+Localhost authentication demonstration.
 
 Install:
     pip install psutil
 
-Dashboard:
-    http://127.0.0.1:8765
+Run:
+    python perimeter_auth.py
 """
 
-import os
 import json
-import math
 import time
 import hmac
-import socket
 import hashlib
 import secrets
 import threading
-import subprocess
 
 from pathlib import Path
-from dataclasses import dataclass, field
 from collections import deque
 
 from http.server import (
@@ -32,787 +27,227 @@ from http.server import (
     ThreadingHTTPServer
 )
 
-from urllib.parse import urlparse, parse_qs
-
 import psutil
 
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
 HOST = "127.0.0.1"
-PORT = 58694
+PORT = 8765
 
-VIRTUAL_ENDPOINTS = 1_000_000
+BASE = f"http://{HOST}:{PORT}"
 
-POLL_INTERVAL = 1.0
-VPN_INTERVAL = 2.0
+CHALLENGE_TTL = 30
+SESSION_TTL = 300
 
-TABLE_LIMIT = 250
-EVENT_HISTORY = 500
-MAX_TRACKED = 20000
+MAX_CHALLENGES = 128
+MAX_SESSIONS = 128
 
-KEY = secrets.token_bytes(32)
+KEY = secrets.token_hex(32)
 
-START = time.monotonic()
-STOP = threading.Event()
+EXTENSION = Path("chrome_sha256_auth")
 
-WIREGUARD = Path(
-    os.environ.get(
-        "ProgramFiles",
-        r"C:\Program Files"
-    )
-) / "WireGuard" / "wg.exe"
+LOCK = threading.RLock()
 
+CHALLENGES = {}
+SESSIONS = {}
 
-# ==========================================
-# ENDPOINT STATISTICS
-# ==========================================
+HISTORY = deque(maxlen=100)
 
-@dataclass
-class Endpoint:
-
-    events: int = 0
-
-    opened: int = 0
-    closed: int = 0
-    changes: int = 0
-
-    first_seen: float = 0
-    last_seen: float = 0
-
-    protocols: set = field(
-        default_factory=set
-    )
-
-    connections: set = field(
-        default_factory=set
-    )
-
-    status: str = "UNKNOWN"
-
-    active_connections: int = 0
+STATS = {
+    "accepted": 0,
+    "rejected": 0,
+    "protected_requests": 0,
+    "denied_requests": 0
+}
 
 
-# ==========================================
-# PERIMETER ANALYSER
-# ==========================================
+def record(event):
 
-class Perimeter:
+    HISTORY.appendleft({
+        "time": time.strftime("%H:%M:%S"),
+        "event": event
+    })
 
-    def __init__(self):
+    print(time.strftime("%H:%M:%S"), event)
 
-        self.lock = threading.RLock()
 
-        self.endpoints = {}
+def cleanup():
 
-        self.history = deque(
-            maxlen=EVENT_HISTORY
+    now = time.monotonic()
+
+    for table in (CHALLENGES, SESSIONS):
+
+        expired = [
+            key for key, expiry in table.items()
+            if expiry <= now
+        ]
+
+        for key in expired:
+            del table[key]
+
+
+def issue_challenge():
+
+    with LOCK:
+
+        cleanup()
+
+        if len(CHALLENGES) >= MAX_CHALLENGES:
+            return None
+
+        challenge = secrets.token_hex(32)
+
+        CHALLENGES[challenge] = (
+            time.monotonic() + CHALLENGE_TTL
         )
 
-        self.events = 0
-        self.opened = 0
-        self.closed = 0
-        self.changes = 0
+        record("CHALLENGE ISSUED")
 
-        self.evicted = 0
+        return challenge
 
-        self.active_connections = 0
-        self.poll_duration = 0
 
-        self.error = None
+def authenticate(challenge, tag):
 
-        self.vpn = {
-            "installed": False,
-            "interfaces": [],
-            "received": 0,
-            "sent": 0,
-            "rx_rate": None,
-            "tx_rate": None,
-            "error": None
-        }
+    with LOCK:
 
-    def identity(self, value):
+        cleanup()
 
-        digest = hmac.new(
-            KEY,
-            repr(value).encode(),
+        expiry = CHALLENGES.pop(
+            challenge, None
+        )
+
+        expected = hmac.new(
+            KEY.encode(),
+            (
+                "perimeter-auth-v1:" + challenge
+            ).encode(),
             hashlib.sha256
-        ).digest()
+        ).hexdigest()
 
-        endpoint = int.from_bytes(
-            digest, "big"
-        ) % VIRTUAL_ENDPOINTS
-
-        return endpoint
-
-    def ensure_endpoint(self, endpoint):
-
-        if endpoint in self.endpoints:
-            return self.endpoints[endpoint]
-
-        if len(self.endpoints) >= MAX_TRACKED:
-
-            inactive = [
-                i for i, e
-                in self.endpoints.items()
-                if not e.active_connections
-            ]
-
-            if not inactive:
-                return None
-
-            oldest = min(
-                inactive,
-                key=lambda i:
-                    self.endpoints[i].last_seen
-            )
-
-            del self.endpoints[oldest]
-
-            self.evicted += 1
-
-        now = time.monotonic()
-
-        self.endpoints[endpoint] = Endpoint(
-            first_seen=now,
-            last_seen=now
+        valid = (
+            expiry is not None
+            and expiry > time.monotonic()
+            and hmac.compare_digest(expected, tag)
         )
 
-        return self.endpoints[endpoint]
+        if not valid:
 
-    def observe(
-        self,
-        endpoint,
-        connection,
-        protocol,
-        event,
-        status
-    ):
+            STATS["rejected"] += 1
 
-        with self.lock:
+            record("AUTHENTICATION REJECTED")
 
-            e = self.ensure_endpoint(endpoint)
+            return None
 
-            if e is None:
-                return
+        if len(SESSIONS) >= MAX_SESSIONS:
 
-            now = time.monotonic()
+            record("SESSION CAPACITY REACHED")
 
-            e.events += 1
-            e.last_seen = now
-            e.status = status
+            return None
 
-            e.protocols.add(protocol)
+        token = secrets.token_urlsafe(32)
 
-            self.events += 1
-
-            if event in ("DISCOVERED", "APPEARED"):
-
-                e.opened += 1
-                self.opened += 1
-
-            elif event == "DISAPPEARED":
-
-                e.closed += 1
-                self.closed += 1
-
-            elif event == "STATE_CHANGED":
-
-                e.changes += 1
-                self.changes += 1
-
-            if event == "DISAPPEARED":
-
-                e.connections.discard(connection)
-
-            else:
-
-                e.connections.add(connection)
-
-            e.active_connections = len(
-                e.connections
-            )
-
-            record = {
-                "time": time.strftime("%H:%M:%S"),
-                "endpoint": endpoint,
-                "protocol": protocol,
-                "event": event,
-                "status": status
-            }
-
-            self.history.appendleft(record)
-
-            print(
-                record["time"],
-                f"ID={endpoint:06d}",
-                protocol,
-                event,
-                status
-            )
-
-    def reconcile(self, current):
-
-        with self.lock:
-
-            for e in self.endpoints.values():
-
-                e.connections.clear()
-                e.active_connections = 0
-
-            for key, state in current.items():
-
-                endpoint = state["endpoint"]
-
-                e = self.ensure_endpoint(endpoint)
-
-                if e is None:
-                    continue
-
-                e.connections.add(key)
-
-                e.active_connections = len(
-                    e.connections
-                )
-
-                e.last_seen = time.monotonic()
-
-                e.protocols.add(
-                    state["protocol"]
-                )
-
-                e.status = state["status"]
-
-            self.active_connections = len(
-                current
-            )
-
-    def inspect(self, endpoint):
-
-        with self.lock:
-
-            e = self.endpoints.get(endpoint)
-
-            if e is None:
-
-                return {
-                    "id": endpoint,
-                    "state": "UNOBSERVED_OR_EVICTED",
-                    "events": 0,
-                    "active_connections": 0
-                }
-
-            return {
-                "id": endpoint,
-
-                "state": (
-                    "ACTIVE"
-                    if e.active_connections
-                    else "INACTIVE"
-                ),
-
-                "events": e.events,
-
-                "opened": e.opened,
-                "closed": e.closed,
-                "changes": e.changes,
-
-                "protocol": ", ".join(
-                    sorted(e.protocols)
-                ),
-
-                "status": e.status,
-
-                "active_connections":
-                    e.active_connections,
-
-                "collision":
-                    e.active_connections > 1,
-
-                "age": round(
-                    time.monotonic() -
-                    e.first_seen, 2
-                ),
-
-                "idle": round(
-                    time.monotonic() -
-                    e.last_seen, 2
-                ),
-
-                "bytes": None,
-                "latency": None,
-                "authentication": None
-            }
-
-    def summary(self):
-
-        with self.lock:
-
-            retained_events = sum(
-                e.events
-                for e in self.endpoints.values()
-            )
-
-            entropy = 0.0
-
-            if retained_events:
-
-                for e in self.endpoints.values():
-
-                    if not e.events:
-                        continue
-
-                    p = (
-                        e.events /
-                        retained_events
-                    )
-
-                    entropy -= p * math.log2(p)
-
-            active = sum(
-                bool(e.active_connections)
-                for e in self.endpoints.values()
-            )
-
-            collisions = sum(
-                e.active_connections > 1
-                for e in self.endpoints.values()
-            )
-
-            return {
-                "capacity": VIRTUAL_ENDPOINTS,
-
-                "observed": len(self.endpoints),
-
-                "active": active,
-
-                "inactive":
-                    len(self.endpoints) - active,
-
-                "untracked":
-                    VIRTUAL_ENDPOINTS -
-                    len(self.endpoints),
-
-                "connections":
-                    self.active_connections,
-
-                "events": self.events,
-
-                "opened": self.opened,
-                "closed": self.closed,
-                "changes": self.changes,
-
-                "collisions": collisions,
-
-                "evicted": self.evicted,
-
-                "entropy": round(entropy, 5),
-
-                "effective": round(
-                    2 ** entropy
-                    if retained_events else 0,
-                    3
-                ),
-
-                "max_entropy": round(
-                    math.log2(VIRTUAL_ENDPOINTS),
-                    5
-                ),
-
-                "poll_ms": round(
-                    self.poll_duration * 1000,
-                    2
-                ),
-
-                "uptime": round(
-                    time.monotonic() - START,
-                    2
-                ),
-
-                "error": self.error,
-
-                "vpn": dict(self.vpn)
-            }
-
-    def snapshot(self):
-
-        with self.lock:
-
-            ranked = sorted(
-                self.endpoints,
-                key=lambda i: (
-                    bool(
-                        self.endpoints[i]
-                        .active_connections
-                    ),
-                    self.endpoints[i].last_seen
-                ),
-                reverse=True
-            )
-
-            return [
-                self.inspect(i)
-                for i in ranked[:TABLE_LIMIT]
-            ]
-
-
-perimeter = Perimeter()
-
-
-# ==========================================
-# REAL NETWORK CONNECTION EVENTS
-# ==========================================
-
-def real_event_worker():
-
-    previous = {}
-
-    first_scan = True
-
-    while not STOP.is_set():
-
-        start = time.monotonic()
-
-        try:
-
-            current = {}
-
-            connections = psutil.net_connections(
-                kind="inet"
-            )
-
-            for conn in connections:
-
-                if not conn.laddr:
-                    continue
-
-                protocol = (
-                    "TCP"
-                    if conn.type ==
-                    socket.SOCK_STREAM
-                    else "UDP"
-                )
-
-                local = tuple(conn.laddr)
-
-                remote = (
-                    tuple(conn.raddr)
-                    if conn.raddr else ()
-                )
-
-                key = (
-                    protocol,
-                    local,
-                    remote,
-                    conn.pid
-                )
-
-                endpoint = perimeter.identity(key)
-
-                current[key] = {
-                    "endpoint": endpoint,
-                    "protocol": protocol,
-                    "status": conn.status
-                }
-
-            with perimeter.lock:
-
-                for key, state in current.items():
-
-                    old = previous.get(key)
-
-                    if old is None:
-
-                        event = (
-                            "DISCOVERED"
-                            if first_scan
-                            else "APPEARED"
-                        )
-
-                    elif (
-                        old["status"] !=
-                        state["status"]
-                    ):
-
-                        event = "STATE_CHANGED"
-
-                    else:
-
-                        continue
-
-                    perimeter.observe(
-                        state["endpoint"],
-                        key,
-                        state["protocol"],
-                        event,
-                        state["status"]
-                    )
-
-                for key, old in previous.items():
-
-                    if key not in current:
-
-                        perimeter.observe(
-                            old["endpoint"],
-                            key,
-                            old["protocol"],
-                            "DISAPPEARED",
-                            "NOT_OBSERVED"
-                        )
-
-                perimeter.reconcile(current)
-
-                perimeter.error = None
-
-                perimeter.poll_duration = (
-                    time.monotonic() - start
-                )
-
-            previous = current
-            first_scan = False
-
-        except (psutil.Error, OSError) as error:
-
-            with perimeter.lock:
-
-                perimeter.error = str(error)
-
-            print("Network telemetry error:", error)
-
-        STOP.wait(POLL_INTERVAL)
-
-
-# ==========================================
-# REAL WIREGUARD TRANSFER MEASUREMENTS
-# ==========================================
-
-def command(args):
-
-    result = subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        timeout=5,
-        creationflags=getattr(
-            subprocess,
-            "CREATE_NO_WINDOW",
-            0
+        SESSIONS[token] = (
+            time.monotonic() + SESSION_TTL
         )
+
+        STATS["accepted"] += 1
+
+        record("AUTHENTICATION ACCEPTED")
+
+        return token
+
+
+def verify_session(token):
+
+    with LOCK:
+
+        cleanup()
+
+        return token in SESSIONS
+
+
+def network_statistics():
+
+    counters = psutil.net_io_counters()
+
+    return {
+        "bytes_received": counters.bytes_recv,
+        "bytes_sent": counters.bytes_sent,
+        "packets_received": counters.packets_recv,
+        "packets_sent": counters.packets_sent,
+        "receive_errors": counters.errin,
+        "send_errors": counters.errout
+    }
+
+
+# ==========================================
+# CHROME EXTENSION GENERATOR
+# ==========================================
+
+def create_extension():
+
+    EXTENSION.mkdir(exist_ok=True)
+
+    manifest = {
+        "manifest_version": 3,
+        "name": "CryptoPerimeter SHA256",
+        "version": "1.0",
+        "description":
+            "Local HMAC-SHA256 authentication",
+        "permissions": ["storage"],
+        "host_permissions": [
+            "http://127.0.0.1:8765/*"
+        ],
+        "action": {
+            "default_popup": "popup.html"
+        }
+    }
+
+    (EXTENSION / "manifest.json").write_text(
+        json.dumps(manifest, indent=4),
+        encoding="utf-8"
     )
 
-    if result.returncode != 0:
+    (EXTENSION / "popup.html").write_text(
+        POPUP_HTML,
+        encoding="utf-8"
+    )
 
-        raise RuntimeError(
-            result.stderr.strip()
-            or "Command failed"
-        )
+    (EXTENSION / "popup.js").write_text(
+        POPUP_JS,
+        encoding="utf-8"
+    )
 
-    return result.stdout.strip()
-
-
-def wireguard_worker():
-
-    previous = None
-
-    while not STOP.is_set():
-
-        data = {
-            "installed": WIREGUARD.exists(),
-            "interfaces": [],
-            "received": 0,
-            "sent": 0,
-            "rx_rate": None,
-            "tx_rate": None,
-            "error": None
-        }
-
-        if data["installed"]:
-
-            try:
-
-                interfaces = command([
-                    str(WIREGUARD),
-                    "show",
-                    "interfaces"
-                ]).split()
-
-                data["interfaces"] = interfaces
-
-                for interface in interfaces:
-
-                    output = command([
-                        str(WIREGUARD),
-                        "show",
-                        interface,
-                        "transfer"
-                    ])
-
-                    for line in output.splitlines():
-
-                        parts = line.split()
-
-                        if len(parts) >= 3:
-
-                            data["received"] += int(
-                                parts[-2]
-                            )
-
-                            data["sent"] += int(
-                                parts[-1]
-                            )
-
-                now = time.monotonic()
-
-                current = (
-                    now,
-                    data["received"],
-                    data["sent"],
-                    tuple(sorted(interfaces))
-                )
-
-                if previous is not None:
-
-                    dt = now - previous[0]
-
-                    rx = (
-                        current[1] - previous[1]
-                    )
-
-                    tx = (
-                        current[2] - previous[2]
-                    )
-
-                    if (
-                        dt > 0
-                        and rx >= 0
-                        and tx >= 0
-                        and current[3] == previous[3]
-                    ):
-
-                        data["rx_rate"] = rx / dt
-                        data["tx_rate"] = tx / dt
-
-                previous = current
-
-            except (
-                OSError,
-                RuntimeError,
-                ValueError,
-                subprocess.TimeoutExpired
-            ) as error:
-
-                data["error"] = str(error)
-
-                previous = None
-
-        with perimeter.lock:
-
-            perimeter.vpn = data
-
-        STOP.wait(VPN_INTERVAL)
+    print("Extension directory:")
+    print(EXTENSION.resolve())
 
 
-# ==========================================
-# LOCALHOST DASHBOARD
-# ==========================================
-
-HTML = r"""
+POPUP_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-
 <meta charset="UTF-8">
-
-<title>CryptoPerimeter</title>
-
 <style>
 
-* {
-    box-sizing: border-box;
-}
-
 body {
+    width: 340px;
     background: #101820;
-    color: #e6edf3;
-    font-family: Consolas, monospace;
-    margin: 24px;
+    color: #eeeeee;
+    font-family: monospace;
+    padding: 15px;
 }
 
-h1, h2 {
+h2 {
     color: #5ce1b9;
-}
-
-.panel {
-    background: #192632;
-    border: 1px solid #30404d;
-    padding: 18px;
-    margin-bottom: 16px;
-    border-radius: 8px;
-}
-
-.grid {
-    display: grid;
-    grid-template-columns:
-        repeat(auto-fit, minmax(170px, 1fr));
-    gap: 10px;
-}
-
-.metric {
-    background: #101820;
-    padding: 14px;
-    border-radius: 5px;
-}
-
-.label {
-    color: #93a5b4;
-    font-size: 12px;
-}
-
-.value {
-    color: #5ce1b9;
-    font-size: 23px;
-    margin-top: 8px;
-}
-
-canvas {
-    width: 100%;
-    max-width: 1000px;
-    image-rendering: pixelated;
-    border: 1px solid #30404d;
-}
-
-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-}
-
-th, td {
-    padding: 9px;
-    border-bottom: 1px solid #30404d;
-    text-align: right;
-}
-
-th {
-    color: #5ce1b9;
-}
-
-tr:hover {
-    background: #253746;
-    cursor: pointer;
 }
 
 input, button {
-    background: #101820;
-    color: #e6edf3;
-    border: 1px solid #5ce1b9;
+    box-sizing: border-box;
+    width: 100%;
     padding: 10px;
-}
-
-button {
-    cursor: pointer;
+    margin: 5px 0;
+    background: #192632;
+    color: white;
+    border: 1px solid #5ce1b9;
 }
 
 pre {
@@ -820,18 +255,304 @@ pre {
     overflow-wrap: anywhere;
 }
 
-.scroll {
-    overflow: auto;
-    max-height: 550px;
+</style>
+</head>
+
+<body>
+
+<h2>CryptoPerimeter</h2>
+
+<p>HMAC-SHA-256 Authorisation</p>
+
+<input id="secret"
+       type="password"
+       placeholder="Controller pairing secret">
+
+<button id="authenticate">
+    Authenticate
+</button>
+
+<button id="request">
+    Send Protected Request
+</button>
+
+<button id="logout">
+    End Local Session
+</button>
+
+<pre id="status">Not authenticated</pre>
+
+<script src="popup.js"></script>
+
+</body>
+</html>
+"""
+
+
+POPUP_JS = r"""
+const BASE = "http://127.0.0.1:8765";
+
+const status = document.getElementById("status");
+
+async function signChallenge(secret, challenge) {
+
+    const encoder = new TextEncoder();
+
+    const key = await crypto.subtle.importKey(
+        "raw",
+        encoder.encode(secret),
+        {
+            name: "HMAC",
+            hash: "SHA-256"
+        },
+        false,
+        ["sign"]
+    );
+
+    const signature = await crypto.subtle.sign(
+        "HMAC",
+        key,
+        encoder.encode(
+            "perimeter-auth-v1:" + challenge
+        )
+    );
+
+    return Array.from(
+        new Uint8Array(signature)
+    ).map(
+        b => b.toString(16).padStart(2, "0")
+    ).join("");
 }
 
-.note {
-    color: #a9b7c5;
-    font-size: 13px;
+
+async function authenticate() {
+
+    try {
+
+        const input = document.getElementById(
+            "secret"
+        );
+
+        const secret = input.value.trim();
+
+        if (!secret) {
+            throw new Error("Enter pairing secret");
+        }
+
+        status.textContent = "Requesting challenge...";
+
+        const challengeResponse = await fetch(
+            BASE + "/challenge",
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: "{}"
+            }
+        );
+
+        if (!challengeResponse.ok) {
+            throw new Error("Challenge unavailable");
+        }
+
+        const challengeData =
+            await challengeResponse.json();
+
+        const challenge = challengeData.challenge;
+
+        const tag = await signChallenge(
+            secret,
+            challenge
+        );
+
+        const response = await fetch(
+            BASE + "/authenticate",
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    challenge,
+                    tag
+                })
+            }
+        );
+
+        const result = await response.json();
+
+        input.value = "";
+
+        if (!response.ok) {
+
+            await chrome.storage.session.remove(
+                "session"
+            );
+
+            throw new Error(
+                result.error || "Rejected"
+            );
+        }
+
+        await chrome.storage.session.set({
+            session: result.session
+        });
+
+        status.textContent =
+            "AUTHORISED\n" +
+            "Algorithm: HMAC-SHA-256\n" +
+            "Session lifetime: " +
+            result.expires_in + " seconds";
+
+    } catch (error) {
+
+        status.textContent =
+            "ERROR: " + error.message;
+    }
+}
+
+
+async function protectedRequest() {
+
+    try {
+
+        const data = await chrome.storage.session.get(
+            "session"
+        );
+
+        if (!data.session) {
+            throw new Error("Authenticate first");
+        }
+
+        const response = await fetch(
+            BASE + "/protected",
+            {
+                headers: {
+                    "Authorization":
+                        "Bearer " + data.session
+                }
+            }
+        );
+
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(
+                result.error || "Request rejected"
+            );
+        }
+
+        status.textContent = JSON.stringify(
+            result, null, 2
+        );
+
+    } catch (error) {
+
+        status.textContent =
+            "ERROR: " + error.message;
+    }
+}
+
+
+async function logout() {
+
+    const data = await chrome.storage.session.get(
+        "session"
+    );
+
+    try {
+
+        if (data.session) {
+
+            await fetch(BASE + "/logout", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Authorization":
+                        "Bearer " + data.session
+                },
+                body: "{}"
+            });
+        }
+
+    } finally {
+
+        await chrome.storage.session.remove(
+            "session"
+        );
+
+        status.textContent =
+            "Local session cleared";
+    }
+}
+
+
+document.getElementById(
+    "authenticate"
+).onclick = authenticate;
+
+document.getElementById(
+    "request"
+).onclick = protectedRequest;
+
+document.getElementById(
+    "logout"
+).onclick = logout;
+"""
+
+
+# ==========================================
+# LOCAL DASHBOARD
+# ==========================================
+
+DASHBOARD = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+
+<title>CryptoPerimeter</title>
+
+<style>
+
+body {
+    background: #101820;
+    color: #eeeeee;
+    font-family: Consolas, monospace;
+    padding: 24px;
+}
+
+h1, h2 {
+    color: #5ce1b9;
+}
+
+.grid {
+    display: grid;
+    grid-template-columns:
+        repeat(auto-fit, minmax(200px, 1fr));
+    gap: 12px;
+}
+
+.metric {
+    background: #192632;
+    padding: 18px;
+    border-radius: 6px;
+}
+
+.value {
+    font-size: 26px;
+    color: #5ce1b9;
+    margin-top: 8px;
+}
+
+pre {
+    background: #192632;
+    padding: 18px;
+    white-space: pre-wrap;
 }
 
 </style>
-
 </head>
 
 <body>
@@ -840,251 +561,48 @@ pre {
 
 <p>George Wagenknecht</p>
 
-<p id="connection">Connecting...</p>
+<p>Real localhost authentication events.</p>
 
-<div class="panel">
+<h2>Authentication statistics</h2>
 
-<h2>Real Windows network events</h2>
+<div class="grid" id="auth"></div>
 
-<div class="grid" id="metrics"></div>
+<h2>Windows network statistics</h2>
 
-<pre id="error"></pre>
+<div class="grid" id="network"></div>
 
-</div>
-
-<div class="panel">
-
-<h2>Real WireGuard telemetry</h2>
-
-<div class="grid" id="vpn"></div>
-
-<pre id="vpnerror"></pre>
-
-</div>
-
-<div class="panel">
-
-<h2>Million-identity activity map</h2>
-
-<canvas id="map"
-        width="1000"
-        height="1000"></canvas>
-
-<p class="note">
-
-Green: active identity.
-Blue: inactive identity.
-Orange: multiple active connections.
-Grey: untracked identity.
-
-Click any pixel to inspect its identity.
-
-</p>
-
-</div>
-
-<div class="panel">
-
-<h2>Individual virtual identity</h2>
-
-<input id="endpoint"
-       type="number"
-       min="0"
-       max="999999"
-       value="0">
-
-<button id="inspect">Inspect</button>
-
-<pre id="details"></pre>
-
-</div>
-
-<div class="panel">
-
-<h2>Observed identities</h2>
-
-<div class="scroll">
-
-<table>
-
-<thead>
-<tr>
-<th>ID</th>
-<th>State</th>
-<th>Protocol</th>
-<th>Status</th>
-<th>Events</th>
-<th>Connections</th>
-<th>Appeared</th>
-<th>Disappeared</th>
-<th>Changes</th>
-</tr>
-</thead>
-
-<tbody id="rows"></tbody>
-
-</table>
-
-</div>
-
-</div>
-
-<div class="panel">
-
-<h2>Live network event history</h2>
-
-<div class="scroll">
+<h2>Event history</h2>
 
 <pre id="history"></pre>
 
-</div>
-
-</div>
-
 <script>
 
-const canvas = document.getElementById("map");
-const ctx = canvas.getContext("2d");
-
-const number = n =>
-    n == null
-    ? "Unavailable"
-    : Number(n).toLocaleString();
-
-function metric(label, value) {
-
-    const box = document.createElement("div");
-    box.className = "metric";
-
-    const title = document.createElement("div");
-    title.className = "label";
-    title.textContent = label;
-
-    const text = document.createElement("div");
-    text.className = "value";
-    text.textContent = value;
-
-    box.append(title, text);
-
-    return box;
-}
-
-function displayMetrics(id, entries) {
+function display(id, data) {
 
     const root = document.getElementById(id);
 
-    root.replaceChildren(
-        ...entries.map(
-            ([label, value]) =>
-                metric(label, value)
-        )
-    );
-}
+    root.replaceChildren();
 
-async function request(path) {
+    for (const [key, value] of Object.entries(data)) {
 
-    const response = await fetch(
-        path,
-        {cache: "no-store"}
-    );
+        const box = document.createElement("div");
 
-    if (!response.ok) {
-        throw new Error("HTTP " + response.status);
-    }
+        box.className = "metric";
 
-    return response.json();
-}
+        const label = document.createElement("div");
 
-async function inspect() {
+        label.textContent = key.toUpperCase();
 
-    const id = Number(
-        document.getElementById("endpoint").value
-    );
+        const number = document.createElement("div");
 
-    if (!Number.isInteger(id) ||
-        id < 0 || id >= 1000000) {
-        return;
-    }
+        number.className = "value";
 
-    const e = await request(
-        "/endpoint?id=" + id
-    );
+        number.textContent =
+            Number(value).toLocaleString();
 
-    document.getElementById(
-        "details"
-    ).textContent = JSON.stringify(
-        e, null, 2
-    );
-}
+        box.append(label, number);
 
-function drawMap(endpoints) {
-
-    ctx.fillStyle = "#26333e";
-    ctx.fillRect(0, 0, 1000, 1000);
-
-    for (const e of endpoints) {
-
-        const x = e.id % 1000;
-        const y = Math.floor(e.id / 1000);
-
-        if (e.connections > 1) {
-
-            ctx.fillStyle = "#f5ae52";
-
-        } else if (e.connections === 1) {
-
-            ctx.fillStyle = "#5ce1b9";
-
-        } else {
-
-            ctx.fillStyle = "#5089cb";
-        }
-
-        ctx.fillRect(x, y, 1, 1);
-    }
-}
-
-function drawTable(endpoints) {
-
-    const rows = document.getElementById("rows");
-
-    rows.replaceChildren();
-
-    for (const e of endpoints) {
-
-        const row = document.createElement("tr");
-
-        const values = [
-            e.id,
-            e.state,
-            e.protocol,
-            e.status,
-            e.events,
-            e.active_connections,
-            e.opened,
-            e.closed,
-            e.changes
-        ];
-
-        for (const value of values) {
-
-            const td = document.createElement("td");
-
-            td.textContent = value ?? "-";
-
-            row.appendChild(td);
-        }
-
-        row.onclick = () => {
-
-            document.getElementById(
-                "endpoint"
-            ).value = e.id;
-
-            inspect().catch(console.error);
-        };
-
-        rows.appendChild(row);
+        root.appendChild(box);
     }
 }
 
@@ -1092,77 +610,27 @@ async function refresh() {
 
     try {
 
-        const data = await request("/status");
+        const response = await fetch("/status", {
+            cache: "no-store"
+        });
 
-        const s = data.summary;
-        const v = s.vpn;
+        const data = await response.json();
 
-        document.getElementById(
-            "connection"
-        ).textContent =
-            "LOCALHOST ONLINE | REAL EVENTS | " +
-            s.uptime + " seconds";
+        display("auth", data.authentication);
 
-        displayMetrics("metrics", [
-
-            ["IDENTITY CAPACITY", number(s.capacity)],
-            ["TRACKED", number(s.observed)],
-            ["ACTIVE", number(s.active)],
-            ["CONNECTIONS", number(s.connections)],
-            ["EVENTS", number(s.events)],
-            ["APPEARED", number(s.opened)],
-            ["DISAPPEARED", number(s.closed)],
-            ["STATE CHANGES", number(s.changes)],
-            ["COLLISIONS", number(s.collisions)],
-            ["ENTROPY", s.entropy + " bits"],
-            ["EFFECTIVE IDENTITIES", s.effective],
-            ["POLL TIME", s.poll_ms + " ms"],
-            ["EVICTED", number(s.evicted)]
-
-        ]);
-
-        displayMetrics("vpn", [
-
-            ["INSTALLED", v.installed ? "YES" : "NO"],
-            ["INTERFACES", v.interfaces.join(", ") || "-"],
-            ["RX BYTES", number(v.received)],
-            ["TX BYTES", number(v.sent)],
-            ["RX B/s", number(v.rx_rate)],
-            ["TX B/s", number(v.tx_rate)]
-
-        ]);
-
-        document.getElementById(
-            "error"
-        ).textContent = s.error || "";
-
-        document.getElementById(
-            "vpnerror"
-        ).textContent = v.error || "";
-
-        drawMap(data.map);
-        drawTable(data.endpoints);
+        display("network", data.network);
 
         document.getElementById(
             "history"
         ).textContent = data.history.map(
-            e =>
-                e.time +
-                " | ID=" +
-                String(e.endpoint).padStart(6, "0") +
-                " | " + e.protocol +
-                " | " + e.event +
-                " | " + e.status
-        ).join("\n");
-
-        await inspect();
+            e => e.time + " | " + e.event
+        ).join("\\n");
 
     } catch (error) {
 
         document.getElementById(
-            "connection"
-        ).textContent =
-            "ERROR: " + error.message;
+            "history"
+        ).textContent = error.message;
 
     } finally {
 
@@ -1170,57 +638,31 @@ async function refresh() {
     }
 }
 
-canvas.onclick = event => {
-
-    const r = canvas.getBoundingClientRect();
-
-    const x = Math.max(0, Math.min(999, Math.floor(
-        (event.clientX - r.left) * 1000 / r.width
-    )));
-
-    const y = Math.max(0, Math.min(999, Math.floor(
-        (event.clientY - r.top) * 1000 / r.height
-    )));
-
-    document.getElementById(
-        "endpoint"
-    ).value = y * 1000 + x;
-
-    inspect().catch(console.error);
-};
-
-document.getElementById(
-    "inspect"
-).onclick = () => inspect().catch(console.error);
-
 refresh();
 
 </script>
-
 </body>
 </html>
 """
 
 
 # ==========================================
-# HTTP SERVER
+# HTTP CONTROLLER
 # ==========================================
 
 class Handler(BaseHTTPRequestHandler):
 
-    def respond(
-        self,
-        body,
-        mime,
-        code=200
-    ):
+    def setup(self):
+
+        super().setup()
+
+        self.connection.settimeout(5)
+
+    def respond(self, body, mime, code=200):
 
         self.send_response(code)
 
-        self.send_header(
-            "Content-Type",
-            mime
-        )
+        self.send_header("Content-Type", mime)
 
         self.send_header(
             "Content-Length",
@@ -1254,87 +696,217 @@ class Handler(BaseHTTPRequestHandler):
             code
         )
 
-    def do_GET(self):
+    def valid_host(self):
 
-        if self.headers.get("Host") != f"{HOST}:{PORT}":
+        return (
+            self.headers.get("Host")
+            == f"{HOST}:{PORT}"
+        )
+
+    def read_json(self):
+
+        if self.headers.get_content_type() != \
+                "application/json":
+
+            raise ValueError("Expected JSON")
+
+        size = int(
+            self.headers.get("Content-Length", "0")
+        )
+
+        if not 0 < size <= 4096:
+            raise ValueError("Invalid request size")
+
+        data = json.loads(
+            self.rfile.read(size)
+        )
+
+        if not isinstance(data, dict):
+            raise ValueError("Expected JSON object")
+
+        return data
+
+    def session_token(self):
+
+        value = self.headers.get(
+            "Authorization", ""
+        )
+
+        if not value.startswith("Bearer "):
+            return ""
+
+        return value[7:]
+
+    def do_POST(self):
+
+        if not self.valid_host():
 
             self.send_json(
-                {"error": "Invalid host"},
-                403
+                {"error": "Invalid host"}, 403
             )
+
             return
 
-        path = urlparse(self.path)
+        try:
 
-        if path.path == "/":
+            data = self.read_json()
 
-            self.respond(
-                HTML.encode(),
-                "text/html; charset=utf-8"
+        except (ValueError, OSError):
+
+            self.send_json(
+                {"error": "Invalid request"}, 400
             )
 
-        elif path.path == "/status":
+            return
 
-            with perimeter.lock:
+        if self.path == "/challenge":
 
-                activity = [
-                    {
-                        "id": i,
-                        "connections":
-                            e.active_connections
-                    }
-                    for i, e
-                    in perimeter.endpoints.items()
-                ]
+            challenge = issue_challenge()
 
-                result = {
-                    "summary":
-                        perimeter.summary(),
-
-                    "endpoints":
-                        perimeter.snapshot(),
-
-                    "map":
-                        activity,
-
-                    "history":
-                        list(perimeter.history)
-                }
-
-            self.send_json(result)
-
-        elif path.path == "/endpoint":
-
-            try:
-
-                endpoint = int(
-                    parse_qs(path.query)["id"][0]
-                )
-
-                if not 0 <= endpoint < VIRTUAL_ENDPOINTS:
-
-                    raise ValueError()
+            if challenge is None:
 
                 self.send_json(
-                    perimeter.inspect(endpoint)
+                    {"error": "Capacity reached"},
+                    429
                 )
 
-            except (
-                KeyError,
-                ValueError,
-                IndexError
+                return
+
+            self.send_json({
+                "challenge": challenge,
+                "expires_in": CHALLENGE_TTL
+            })
+
+        elif self.path == "/authenticate":
+
+            challenge = data.get("challenge", "")
+            tag = data.get("tag", "")
+
+            if (
+                not isinstance(challenge, str)
+                or not isinstance(tag, str)
+                or len(challenge) != 64
+                or len(tag) != 64
+                or any(c not in "0123456789abcdef"
+                       for c in challenge + tag)
             ):
 
                 self.send_json(
-                    {"error": "Invalid endpoint"},
+                    {"error": "Invalid credentials"},
                     400
                 )
+
+                return
+
+            token = authenticate(challenge, tag)
+
+            if token is None:
+
+                self.send_json(
+                    {"error": "Authentication failed"},
+                    401
+                )
+
+                return
+
+            self.send_json({
+                "authorised": True,
+                "session": token,
+                "expires_in": SESSION_TTL
+            })
+
+        elif self.path == "/logout":
+
+            with LOCK:
+
+                SESSIONS.pop(
+                    self.session_token(), None
+                )
+
+                record("SESSION LOGOUT REQUEST")
+
+            self.send_json({"logged_out": True})
 
         else:
 
             self.send_json(
-                {"error": "Not found"},
-                404
+                {"error": "Not found"}, 404
+            )
+
+    def do_GET(self):
+
+        if not self.valid_host():
+
+            self.send_json(
+                {"error": "Invalid host"}, 403
+            )
+
+            return
+
+        if self.path == "/":
+
+            self.respond(
+                DASHBOARD.encode(),
+                "text/html; charset=utf-8"
+            )
+
+        elif self.path == "/status":
+
+            with LOCK:
+
+                cleanup()
+
+                authentication = {
+                    **STATS,
+                    "active_sessions": len(SESSIONS),
+                    "pending_challenges":
+                        len(CHALLENGES)
+                }
+
+                history = list(HISTORY)
+
+            self.send_json({
+                "authentication": authentication,
+                "network": network_statistics(),
+                "history": history
+            })
+
+        elif self.path == "/protected":
+
+            token = self.session_token()
+
+            if not verify_session(token):
+
+                with LOCK:
+
+                    STATS["denied_requests"] += 1
+
+                    record("PROTECTED REQUEST DENIED")
+
+                self.send_json(
+                    {"error": "Unauthorised"}, 401
+                )
+
+                return
+
+            with LOCK:
+
+                STATS["protected_requests"] += 1
+
+                record("PROTECTED REQUEST ACCEPTED")
+
+            self.send_json({
+                "authorised": True,
+                "message":
+                    "Protected localhost request accepted",
+                "algorithm": "HMAC-SHA-256",
+                "network": network_statistics()
+            })
+
+        else:
+
+            self.send_json(
+                {"error": "Not found"}, 404
             )
 
     def log_message(self, *args):
@@ -1348,22 +920,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
 
+    create_extension()
+
     server = ThreadingHTTPServer(
         (HOST, PORT),
         Handler
     )
 
     server.daemon_threads = True
-
-    for worker in (
-        real_event_worker,
-        wireguard_worker
-    ):
-
-        threading.Thread(
-            target=worker,
-            daemon=True
-        ).start()
 
     print("=" * 65)
 
@@ -1372,23 +936,16 @@ def main():
 
     print("=" * 65)
 
-    print("MODE: REAL NETWORK TELEMETRY")
+    print("Dashboard:", BASE)
 
-    print(f"Dashboard: http://{HOST}:{PORT}")
+    print("Pairing secret:")
+    print(KEY)
 
-    print(
-        f"Virtual identities: "
-        f"{VIRTUAL_ENDPOINTS:,}"
-    )
-
-    print(
-        f"Polling interval: "
-        f"{POLL_INTERVAL} seconds"
-    )
+    print("Challenge TTL:", CHALLENGE_TTL)
+    print("Session TTL:", SESSION_TTL)
 
     print("Synthetic events: DISABLED")
-    print("External packet generation: DISABLED")
-    print("Routing modification: DISABLED")
+    print("External forwarding: DISABLED")
 
     print("=" * 65)
 
@@ -1398,11 +955,10 @@ def main():
 
     except KeyboardInterrupt:
 
-        print("\nStopping analyser...")
+        print("\nStopping controller...")
 
     finally:
 
-        STOP.set()
         server.server_close()
 
 
