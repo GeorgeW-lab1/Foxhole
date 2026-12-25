@@ -2,6 +2,7 @@
 import ctypes, ipaddress, json, os, re, secrets, select, signal, socket, socketserver, struct, subprocess, sys, threading, time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+import psutil
 from gate import Gate, make_handler
 
 HOME = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "wggate-local"
@@ -50,6 +51,40 @@ def address(kind, take):
 
 def family_of(host): return socket.AF_INET6 if ":" in host else socket.AF_INET
 
+TUN_IPS = {"192.168.123.1", "fd00:123::1"}
+DNS = ("1.1.1.1", 53)
+grants = {}  # program path -> expiry
+caller = threading.local()  # program making the current API request
+
+def active(app): return grants.get(app, 0) > time.monotonic()
+
+def any_active(): return any(active(app) for app in list(grants))
+
+def program(match):
+    """The single program owning all matching TCP connections, else None (deny)."""
+    try:
+        apps = {psutil.Process(c.pid).exe().lower() for c in psutil.net_connections("tcp")
+                if c.status == "ESTABLISHED" and c.pid and c.laddr and c.raddr and match(c)}
+    except (psutil.Error, OSError):
+        return None
+    return apps.pop() if len(apps) == 1 else None
+
+def owner(target):
+    return program(lambda c: c.laddr.ip in TUN_IPS and
+                   (str(ipaddress.ip_address(c.raddr.ip)), c.raddr.port) == target)
+
+class AppGate(Gate):
+    def remaining(self): return max(0, round(grants.get(caller.app, 0) - time.monotonic()))
+
+def app_handler(base, port):
+    class Handler(base):
+        def do_POST(self):
+            source = self.client_address[1]
+            caller.app = program(lambda c: c.laddr.port == source and c.raddr.port == port)
+            if caller.app is None: return self.reply(403, {"error": "unknown program"})
+            super().do_POST()
+    return Handler
+
 OK = b"\x05\x00\x00\x01\x7f\x00\x00\x01"
 
 class Socks(socketserver.BaseRequestHandler):
@@ -61,14 +96,15 @@ class Socks(socketserver.BaseRequestHandler):
             _, command, _, kind = read(c, 4)
             target = address(kind, lambda n: read(c, n))
             if command == 3: return self.udp(c)
-            if command != 1 or not self.server.allowed():
+            app = owner(target) if command == 1 else None
+            if not active(app):
                 return c.sendall(b"\x05\x02\x00\x01" + bytes(6))
             with outbound(family_of(target[0]), socket.SOCK_STREAM) as remote:
                 remote.settimeout(10)
                 remote.connect(target)
                 c.sendall(OK + bytes(2))
                 peers = {c: remote, remote: c}
-                while self.server.allowed():  # expiry cuts open connections
+                while active(app):  # expiry cuts open connections
                     for s in select.select(list(peers), [], [], 0.5)[0]:
                         data = s.recv(65536)
                         if not data: return
@@ -87,13 +123,14 @@ class Socks(socketserver.BaseRequestHandler):
                     if s is control: return  # flow closed
                     try:
                         data, source = s.recvfrom(65535)
-                        if not self.server.allowed(): continue
+                        if not any_active(): continue
                         if s is local:
                             client = source
                             if data[2]: continue  # fragments unsupported
                             end = 4 + (4 if data[3] == 1 else 16) + 2
                             rest = iter([data[4:end - 2], data[end - 2:end]])
                             target = address(data[3], lambda n: next(rest))
+                            if target != DNS: continue  # other UDP cannot be tied to a program
                             family = family_of(target[0])
                             if family not in remotes: remotes[family] = outbound(family, socket.SOCK_DGRAM)
                             remotes[family].sendto(data[end:], target)
@@ -108,11 +145,13 @@ class Socks(socketserver.BaseRequestHandler):
 
 class Proxy(socketserver.ThreadingTCPServer):
     daemon_threads = True
-    allowed = staticmethod(lambda: False)
 
 class Access:
-    def unlock(self, ttl): find_interfaces()
-    def lock(self): pass  # the proxy checks gate.until for all traffic
+    def unlock(self, ttl):
+        find_interfaces()
+        grants[caller.app] = time.monotonic() + ttl
+        log(f"Allowed: {caller.app}")
+    def lock(self): grants.pop(caller.app, None)
 
 LOG = HERE / "wggate.log"
 
@@ -165,10 +204,9 @@ def main():
         sys.exit(f"Put {TUN.name} and wintun.dll in {HERE}")
     cfg = json.loads(CONFIG.read_text())
     restore()
-    gate = Gate(cfg, Access())
+    gate = AppGate(cfg, Access())
     proxy = Proxy(("127.0.0.1", SOCKS_PORT), Socks)
-    proxy.allowed = lambda: gate.until > gate.clock()
-    api = ThreadingHTTPServer(("127.0.0.1", cfg["port"]), make_handler(gate, cfg["port"]))
+    api = ThreadingHTTPServer(("127.0.0.1", cfg["port"]), app_handler(make_handler(gate, cfg["port"]), cfg["port"]))
     for server in (proxy, api): threading.Thread(target=server.serve_forever, daemon=True).start()
 
     @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
